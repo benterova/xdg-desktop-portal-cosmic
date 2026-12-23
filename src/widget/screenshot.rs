@@ -39,14 +39,14 @@ pub struct ScreenshotSelection<'a, Msg> {
     on_pointer_anchor: Option<Box<dyn Fn(Point) -> Msg + 'a>>,
 }
 
-struct WindowGrid {
-    columns: usize,
-    cell: Size,
-    gap: f32,
+pub(super) struct WindowGrid {
+    pub(super) columns: usize,
+    pub(super) cell: Size,
+    pub(super) gap: f32,
 }
 
 impl WindowGrid {
-    fn new(count: usize, available: Size, gap: f32) -> Self {
+    pub(super) fn new(count: usize, available: Size, gap: f32) -> Self {
         let aspect = available.width / available.height.max(1.0);
         let columns = ((count as f32 * aspect / 1.6).sqrt().round() as usize).clamp(1, count);
         let rows = count.div_ceil(columns);

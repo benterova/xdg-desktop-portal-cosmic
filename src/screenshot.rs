@@ -1,8 +1,9 @@
 #![allow(dead_code, unused_variables)]
 
+use cosmic::config::tablet_mode;
 use cosmic::cosmic_config::CosmicConfigEntry;
-use cosmic::iced::keyboard::Key;
 use cosmic::iced::keyboard::key::Named;
+use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface;
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedOutput, SctkLayerSurfaceSettings,
@@ -31,6 +32,7 @@ use crate::config::{self};
 use crate::wayland::{CaptureSource, ShmImage, WaylandHelper};
 use crate::widget::keyboard_wrapper::KeyboardWrapper;
 use crate::widget::rectangle_selection::DragState;
+use crate::widget::region;
 use crate::{PortalResponse, fl, subscription};
 
 const PREVIEW_EDGE: u32 = 512;
@@ -86,7 +88,7 @@ struct PickColorResult {
 }
 
 /// Logical Size and Position of a rectangle
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -95,7 +97,7 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn intersect(&self, other: Rect) -> Option<Rect> {
+    pub fn intersect(&self, other: Rect) -> Option<Rect> {
         let left = self.left.max(other.left);
         let top = self.top.max(other.top);
         let right = self.right.min(other.right);
@@ -343,6 +345,8 @@ pub enum Msg {
     Choice(Choice),
     OutputChanged(WlOutput),
     WindowChosen(ExtForeignToplevelHandleV1),
+    /// Tablet: a window was tapped, but not captured yet
+    WindowSelected(ExtForeignToplevelHandleV1),
     PointerAnchor(window::Id, Point),
     WindowPreview(window::Id, ExtForeignToplevelHandleV1, widget_image::Handle),
     Location(usize),
@@ -387,6 +391,10 @@ pub struct Args {
     toplevels: HashMap<String, Vec<ToplevelInfo>>,
     previews: HashMap<ExtForeignToplevelHandleV1, widget_image::Handle>,
     pointer_anchor: Option<(String, Point)>,
+    /// The screens at the time of the pictures. The tablet may be turned while the picker is open.
+    screens: HashMap<String, Rect>,
+    /// Tablet: the window to capture, instead of the active one
+    selected_window: Option<ExtForeignToplevelHandleV1>,
     pub tx: Sender<PortalResponse<ScreenshotResult>>,
     pub choice: Choice,
     pub location: ImageSaveLocation,
@@ -395,11 +403,27 @@ pub struct Args {
 
 impl Args {
     fn active_window(&self) -> Option<&ExtForeignToplevelHandleV1> {
-        self.toplevels
-            .values()
-            .flatten()
-            .find(|window| window.state.contains(&State::Activated))
-            .map(|window| &window.foreign_toplevel)
+        self.selected_window.as_ref().or_else(|| {
+            self.toplevels
+                .values()
+                .flatten()
+                .find(|window| window.state.contains(&State::Activated))
+                .map(|window| &window.foreign_toplevel)
+        })
+    }
+
+    /// The rectangle to start with on this screen in tablet mode.
+    fn fitted_rectangle(&self, screen: &str, saved: Option<config::screenshot::Rect>) -> Rect {
+        let frame = match &self.choice {
+            Choice::Rectangle(rect, _) => Some(*rect),
+            _ => saved.map(|r| Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            }),
+        };
+        region::fit(frame, self.screens.get(screen).copied().unwrap_or_default())
     }
 }
 
@@ -604,6 +628,21 @@ impl Screenshot {
                     toplevels,
                     previews: HashMap::new(),
                     pointer_anchor,
+                    screens: outputs
+                        .iter()
+                        .map(|output| {
+                            let (left, top) = output.logical_position;
+                            let (width, height) = output.logical_size;
+                            let screen = Rect {
+                                left,
+                                top,
+                                right: left + width,
+                                bottom: top + height,
+                            };
+                            (output.name.clone(), screen)
+                        })
+                        .collect(),
+                    selected_window: None,
                     tx,
                     location: config.save_location,
                     // TODO cover all outputs at start of rectangle?
@@ -668,7 +707,9 @@ pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_,
         .iter()
         .all(|output| args.output_images.contains_key(&output.name));
     let theme = portal.core.system_theme().cosmic();
-    KeyboardWrapper::new(
+    let content: cosmic::Element<'_, Msg> = if tablet_mode() {
+        tablet_view(portal, args, output, can_capture_desktop)
+    } else {
         crate::widget::screenshot::ScreenshotSelection::new(
             args.choice.clone(),
             img,
@@ -692,36 +733,66 @@ pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_,
             Msg::Location,
             theme.spacing,
             i as u128,
-        ),
-        |key, modifiers| {
-            if modifiers.control() {
-                match key {
-                    Key::Named(Named::Copy) => {
+        )
+        .into()
+    };
+    KeyboardWrapper::new(content, |key, modifiers| {
+        if modifiers.control() {
+            match key {
+                Key::Named(Named::Copy) => {
+                    return Some(Msg::CaptureWithLocation(ImageSaveLocation::Clipboard));
+                }
+                Key::Named(Named::Save) => {
+                    return Some(Msg::CaptureWithLocation(ImageSaveLocation::Pictures));
+                }
+                Key::Character(ref value) => {
+                    let value = value.as_str();
+                    if value.eq_ignore_ascii_case("c") {
                         return Some(Msg::CaptureWithLocation(ImageSaveLocation::Clipboard));
-                    }
-                    Key::Named(Named::Save) => {
+                    } else if value.eq_ignore_ascii_case("s") {
                         return Some(Msg::CaptureWithLocation(ImageSaveLocation::Pictures));
                     }
-                    Key::Character(ref value) => {
-                        let value = value.as_str();
-                        if value.eq_ignore_ascii_case("c") {
-                            return Some(Msg::CaptureWithLocation(ImageSaveLocation::Clipboard));
-                        } else if value.eq_ignore_ascii_case("s") {
-                            return Some(Msg::CaptureWithLocation(ImageSaveLocation::Pictures));
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
+        }
 
-            match key {
-                Key::Named(Named::Enter) => Some(Msg::Capture),
-                Key::Named(Named::Escape) => Some(Msg::Cancel),
-                _ => None,
+        match key {
+            Key::Named(Named::Enter) => Some(Msg::Capture),
+            Key::Named(Named::Escape) => Some(Msg::Cancel),
+            // The back gesture
+            Key::Named(Named::ArrowLeft) if tablet_mode() && modifiers == Modifiers::ALT => {
+                Some(Msg::Cancel)
             }
-        },
-    )
+            _ => None,
+        }
+    })
     .into()
+}
+
+fn tablet_view<'a>(
+    portal: &'a CosmicPortal,
+    args: &'a Args,
+    output: &'a OutputState,
+    can_capture_desktop: bool,
+) -> cosmic::Element<'a, Msg> {
+    let screen = args.screens.get(&output.name).copied().unwrap_or_default();
+    let rectangle = args.fitted_rectangle(&output.name, portal.config.screenshot.last_rectangle);
+    crate::widget::screenshot_tablet::view(crate::widget::screenshot_tablet::Picker {
+        choice: &args.choice,
+        output: &output.name,
+        image: args.output_images.get(&output.name),
+        screen,
+        can_capture_desktop,
+        windows: args
+            .toplevels
+            .get(&output.name)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+        selected_window: args.active_window(),
+        previews: &args.previews,
+        rectangle,
+    })
 }
 
 pub fn update_msg(
@@ -749,6 +820,7 @@ pub fn update_msg(
                 choice,
                 output_images: mut images,
                 location,
+                screens,
                 ..
             } = args;
 
@@ -773,6 +845,11 @@ pub fn update_msg(
                                 top: pos.1,
                                 right: pos.0 + output.logical_size.0 as i32,
                                 bottom: pos.1 + output.logical_size.1 as i32,
+                            };
+
+                            let output_rect = match screens.get(&name) {
+                                Some(screen) if tablet_mode() => *screen,
+                                _ => output_rect,
                             };
 
                             r.intersect(output_rect)?;
@@ -877,6 +954,12 @@ pub fn update_msg(
             cosmic::Task::none()
         }
         Msg::WindowChosen(window) => capture_window(portal, window),
+        Msg::WindowSelected(window) => {
+            if let Some(args) = portal.screenshot_args.as_mut() {
+                args.selected_window = Some(window);
+            }
+            cosmic::Task::none()
+        }
         Msg::PointerAnchor(id, point) => {
             if portal.screenshot_args.is_some()
                 && let Some(output) = portal.outputs.iter_mut().find(|output| output.id == id)
@@ -1065,11 +1148,16 @@ fn start_window_previews(portal: &mut CosmicPortal) -> cosmic::app::Task<crate::
 
 pub fn update_args(
     portal: &mut CosmicPortal,
-    args: Args,
+    mut args: Args,
 ) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
     if portal.outputs.is_empty() {
         tracing::warn!("No outputs available to show the screenshot picker");
         return cosmic::Task::none();
+    }
+
+    if tablet_mode() && matches!(args.choice, Choice::Rectangle(..)) {
+        let rect = args.fitted_rectangle(&portal.outputs[0].name, None);
+        args.choice = Choice::Rectangle(rect, DragState::None);
     }
 
     // update output bg sources
