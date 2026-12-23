@@ -3,7 +3,9 @@ use cosmic::iced::core::layout::Node;
 use cosmic::iced::core::renderer::Quad;
 use cosmic::iced::core::widget::Tree;
 use cosmic::iced::core::widget::tree::{self, State};
-use cosmic::iced::core::{Background, Border, Color, Length, Renderer, Shadow, Size, mouse};
+use cosmic::iced::core::{
+    Background, Border, Color, Length, Point, Renderer, Shadow, Size, mouse, touch,
+};
 use cosmic::widget::Widget;
 
 pub struct OutputSelection<Msg> {
@@ -128,6 +130,39 @@ impl<Msg: Clone + 'static> Widget<Msg, cosmic::Theme, cosmic::Renderer> for Outp
             shell.publish(self.on_press.clone());
             shell.capture_event();
         }
+        // A finger chooses the screen when it is lifted, so that a touch by accident can be
+        // dragged away. It has not entered the screen before.
+        if let cosmic::iced::core::Event::Touch(event) = event {
+            match *event {
+                touch::Event::FingerPressed { id, position }
+                    if my_state.finger.is_none() && layout.bounds().contains(position) =>
+                {
+                    my_state.finger = Some((id, position));
+                    shell.publish(self.on_enter.clone());
+                    shell.capture_event();
+                }
+                touch::Event::FingerMoved { id, position }
+                    if my_state.finger.is_some_and(|(finger, from)| {
+                        finger == id && from.distance(position) > 16.0
+                    }) =>
+                {
+                    my_state.finger = None;
+                }
+                touch::Event::FingerLifted { id, .. }
+                    if my_state.finger.is_some_and(|(finger, _)| finger == id) =>
+                {
+                    my_state.finger = None;
+                    shell.publish(self.on_press.clone());
+                    shell.capture_event();
+                }
+                touch::Event::FingerLost { id, .. }
+                    if my_state.finger.is_some_and(|(finger, _)| finger == id) =>
+                {
+                    my_state.finger = None;
+                }
+                _ => {}
+            }
+        }
         if changed
             && let cosmic::iced::core::Event::Mouse(mouse::Event::CursorMoved { .. })
             | cosmic::iced::core::Event::Mouse(mouse::Event::CursorEntered) = event
@@ -142,6 +177,8 @@ impl<Msg: Clone + 'static> Widget<Msg, cosmic::Theme, cosmic::Renderer> for Outp
 pub struct MyState {
     pub hovered: bool,
     pub focused: bool,
+    /// The finger on the screen and where it was put down
+    pub finger: Option<(touch::Finger, Point)>,
 }
 
 impl<'a, Message> From<OutputSelection<Message>> for cosmic::Element<'a, Message>

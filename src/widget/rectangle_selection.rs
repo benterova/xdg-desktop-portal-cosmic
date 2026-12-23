@@ -7,7 +7,7 @@ use cosmic::iced::clipboard::mime::{AllowedMimeTypes, AsMimeTypes};
 use cosmic::iced::core::clipboard::DndSource;
 use cosmic::iced::core::layout::Node;
 use cosmic::iced::core::renderer::Quad;
-use cosmic::iced::core::{Border, Color, Length, Point, Rectangle, Renderer, Shadow, Size};
+use cosmic::iced::core::{Border, Color, Length, Point, Rectangle, Renderer, Shadow, Size, touch};
 use cosmic::iced::{self, mouse};
 use cosmic::widget::{self, Widget};
 
@@ -207,6 +207,28 @@ impl<Msg> RectangleSelection<Msg> {
             return DragState::E;
         };
         DragState::None
+    }
+
+    fn start_drag(&mut self, cursor: mouse::Cursor, shell: &mut iced::core::Shell<'_, Msg>) {
+        let s = self.drag_state(cursor);
+        if let DragState::None = s {
+            let mut pos = cursor.position().unwrap_or_default();
+            pos.x += self.output_rect.left as f32;
+            pos.y += self.output_rect.top as f32;
+            self.drag_state = DragState::SE;
+            shell.publish((self.on_rectangle)(
+                DragState::SE,
+                Rect {
+                    left: pos.x as i32,
+                    top: pos.y as i32,
+                    right: pos.x as i32 + 1,
+                    bottom: pos.y as i32 + 1,
+                },
+            ));
+        } else {
+            self.drag_state = s;
+            shell.publish((self.on_rectangle)(s, self.rectangle_selection));
+        }
     }
 
     fn handle_drag_pos(&mut self, x: i32, y: i32, shell: &mut iced::core::Shell<'_, Msg>) {
@@ -429,26 +451,40 @@ impl<Msg: 'static + Clone> Widget<Msg, cosmic::Theme, cosmic::Renderer>
                         DndAction::Copy,
                     );
 
-                    let s = self.drag_state(cursor);
-                    if let DragState::None = s {
-                        let mut pos = cursor.position().unwrap_or_default();
-                        pos.x += self.output_rect.left as f32;
-                        pos.y += self.output_rect.top as f32;
-                        self.drag_state = DragState::SE;
-                        shell.publish((self.on_rectangle)(
-                            DragState::SE,
-                            Rect {
-                                left: pos.x as i32,
-                                top: pos.y as i32,
-                                right: pos.x as i32 + 1,
-                                bottom: pos.y as i32 + 1,
-                            },
-                        ));
-                    } else {
-                        self.drag_state = s;
-                        shell.publish((self.on_rectangle)(s, self.rectangle_selection));
-                    }
+                    self.start_drag(cursor, shell);
                     return shell.capture_event();
+                }
+                shell.capture_event();
+            }
+            // A drag and drop needs the pointer, but the events of a finger keep coming to the
+            // surface where it was put down.
+            cosmic::iced::core::Event::Touch(e) => {
+                match *e {
+                    touch::Event::FingerPressed { position, .. }
+                        if self.drag_state == DragState::None
+                            && layout.bounds().contains(position) =>
+                    {
+                        self.start_drag(mouse::Cursor::Available(position), shell);
+                    }
+                    touch::Event::FingerMoved { position, .. }
+                        if self.drag_state != DragState::None =>
+                    {
+                        self.handle_drag_pos(
+                            position.x.round() as i32,
+                            position.y.round() as i32,
+                            shell,
+                        );
+                    }
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }
+                        if self.drag_state != DragState::None =>
+                    {
+                        self.drag_state = DragState::None;
+                        shell.publish((self.on_rectangle)(
+                            DragState::None,
+                            self.rectangle_selection,
+                        ));
+                    }
+                    _ => return,
                 }
                 shell.capture_event();
             }
