@@ -1509,7 +1509,7 @@ dependencies = [
 [[package]]
 name = "cosmic-files"
 version = "1.12.0"
-source = "git+https://github.com/pop-os/cosmic-files#3165e0f7e46da0cbc852d729af99eaa3a3fead37"
+source = "git+https://github.com/pop-os/cosmic-files#00714f9527f74210ebf900d6ea05bbb081dc0bf2"
 dependencies = [
  "anyhow",
  "atomic_float",
