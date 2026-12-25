@@ -75,6 +75,11 @@ impl FileChooserOptions {
         }
     }
 
+    /// Whether the app accepts more than one path.
+    fn multiple(&self) -> bool {
+        matches!(self, Self::OpenFile(x) if x.multiple.unwrap_or(false))
+    }
+
     fn choices(&self) -> Option<Choices> {
         match self {
             Self::OpenFile(x) => x.choices.clone(),
@@ -281,6 +286,15 @@ fn file_chooser_update_msg(
     tracing::debug!("file chooser result {:?}", dialog_res);
     let response = match dialog_res {
         DialogResult::Cancel => PortalResponse::Cancelled,
+        // In tablet mode, a long press starts a selection that can hold several items, also when
+        // the app asked for one. Do not guess which one was meant.
+        DialogResult::Open(paths) if paths.len() > 1 && !args.options.multiple() => {
+            tracing::error!(
+                "{} paths were chosen, but the app asked for one",
+                paths.len()
+            );
+            PortalResponse::Other
+        }
         DialogResult::Open(paths) => {
             let mut uris = Vec::with_capacity(paths.len());
             for path in paths {
@@ -499,4 +513,28 @@ pub fn update_args(portal: &mut CosmicPortal, args: Args) -> cosmic::Task<cosmic
     let id = dialog.window_id();
     portal.file_choosers.insert(id, (args, dialog));
     cosmic::iced::Task::batch(cmds).map(move |msg| map_msg(id, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_open_request_for_several_accepts_several() {
+        let open = |multiple| {
+            FileChooserOptions::OpenFile(OpenFileOptions {
+                accept_label: None,
+                modal: None,
+                multiple,
+                directory: None,
+                filters: None,
+                current_filter: None,
+                choices: None,
+                current_folder: None,
+            })
+        };
+        assert!(open(Some(true)).multiple());
+        assert!(!open(Some(false)).multiple());
+        assert!(!open(None).multiple());
+    }
 }
