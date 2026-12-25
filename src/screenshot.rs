@@ -333,6 +333,8 @@ fn write_png<W: io::Write>(w: W, image: &RgbaImage) -> Result<(), png::EncodingE
     let mut encoder = png::Encoder::new(w, image.width(), image.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    // The default level costs several times more CPU for a somewhat smaller file.
+    encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder.write_header()?;
     writer.write_image_data(image.as_raw())
 }
@@ -475,6 +477,19 @@ fn logical_cursor_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_png_keeps_every_pixel() {
+        let image = RgbaImage::from_fn(64, 48, |x, y| {
+            image::Rgba([x as u8, y as u8, (x * y) as u8, 255 - x as u8])
+        });
+        let mut buffer = Vec::new();
+        write_png(&mut buffer, &image).unwrap();
+        let read = image::load_from_memory_with_format(&buffer, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(read, image);
+    }
 
     #[test]
     fn cursor_position_uses_logical_coordinates_on_scaled_displays() {
@@ -824,48 +839,64 @@ pub fn update_msg(
                 ..
             } = args;
 
-            let image_path = Screenshot::get_img_path(location);
+            // Combining and encoding take long enough to stall the UI thread,
+            // which would keep the picker on screen after the tap.
+            tokio::spawn(async move {
+                let (image_path, buffer) = tokio::task::spawn_blocking(move || {
+                    let image_path = Screenshot::get_img_path(location);
 
-            let image = match choice {
-                Choice::Output(name) => {
-                    let image = images.remove(&name).map(|img| img.rgba);
-                    if image.is_none() {
-                        tracing::error!("Failed to find output {}", name);
-                    }
-                    image
-                }
-                Choice::Rectangle(r, _) => r.dimensions().map(|_| {
-                    let frames = images
-                        .into_iter()
-                        .filter_map(|(name, raw_img)| {
-                            let output = outputs.iter().find(|o| o.name == name)?;
-                            let pos = output.logical_pos;
-                            let output_rect = Rect {
-                                left: pos.0,
-                                top: pos.1,
-                                right: pos.0 + output.logical_size.0 as i32,
-                                bottom: pos.1 + output.logical_size.1 as i32,
-                            };
+                    let image = match choice {
+                        Choice::Output(name) => {
+                            let image = images.remove(&name).map(|img| img.rgba);
+                            if image.is_none() {
+                                tracing::error!("Failed to find output {}", name);
+                            }
+                            image
+                        }
+                        Choice::Rectangle(r, _) => r.dimensions().map(|_| {
+                            let frames = images
+                                .into_iter()
+                                .filter_map(|(name, raw_img)| {
+                                    let output = outputs.iter().find(|o| o.name == name)?;
+                                    let pos = output.logical_pos;
+                                    let output_rect = Rect {
+                                        left: pos.0,
+                                        top: pos.1,
+                                        right: pos.0 + output.logical_size.0 as i32,
+                                        bottom: pos.1 + output.logical_size.1 as i32,
+                                    };
 
-                            let output_rect = match screens.get(&name) {
-                                Some(screen) if tablet_mode() => *screen,
-                                _ => output_rect,
-                            };
+                                    let output_rect = match screens.get(&name) {
+                                        Some(screen) if tablet_mode() => *screen,
+                                        _ => output_rect,
+                                    };
 
-                            r.intersect(output_rect)?;
-                            Some((raw_img.rgba, output_rect))
-                        })
-                        .collect::<Vec<_>>();
-                    combined_image(r, frames)
-                }),
-                Choice::Window => unreachable!("Window capture is handled before taking the args"),
-            };
-            let buffer = image.and_then(|image| {
-                Screenshot::save_rgba(&image, image_path.as_deref())
-                    .inspect_err(|err| tracing::error!("Failed to capture screenshot: {err}"))
-                    .ok()
+                                    r.intersect(output_rect)?;
+                                    Some((raw_img.rgba, output_rect))
+                                })
+                                .collect::<Vec<_>>();
+                            combined_image(r, frames)
+                        }),
+                        Choice::Window => {
+                            unreachable!("Window capture is handled before taking the args")
+                        }
+                    };
+                    let buffer = image.and_then(|image| {
+                        Screenshot::save_rgba(&image, image_path.as_deref())
+                            .inspect_err(|err| {
+                                tracing::error!("Failed to capture screenshot: {err}")
+                            })
+                            .ok()
+                    });
+                    (image_path, buffer)
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::error!("Screenshot task failed: {err}");
+                    (None, None)
+                });
+                finish_capture(tx, image_path, buffer).await;
             });
-            tokio::spawn(finish_capture(tx, image_path, buffer));
             cosmic::Task::batch(cmds)
         }
         Msg::CaptureWithLocation(location) => {
